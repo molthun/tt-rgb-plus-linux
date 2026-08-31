@@ -146,16 +146,20 @@ class TTController:
         return self.command([0xFE, 0x33])
 
     def firmware(self) -> tuple[int, int, int]:
-        data = self.command([0x33, 0x50])
-        return tuple((data + [0, 0, 0])[:3])  # type: ignore[return-value]
+        # The controller echoes the request header [0x33, 0x50] before the
+        # three version bytes.
+        data = self.command([0x33, 0x50]) + [0] * 5
+        return data[2], data[3], data[4]
 
     def fan_data(self, port: int) -> tuple[int, int, int]:
-        data = self.command([0x33, 0x51, port])
-        padded = data + [0] * 5
-        speed = padded[2]
-        rpm = (padded[4] << 8) + padded[3]
-        detected_port = padded[0]
-        return detected_port, speed, rpm
+        # The reply echoes the request header [0x33, 0x51, port], then carries
+        # the port status, the speed percent, and the RPM as a little-endian
+        # uint16.
+        data = self.command([0x33, 0x51, port]) + [0] * 7
+        status = data[3]
+        speed = data[4]
+        rpm = (data[6] << 8) + data[5]
+        return status, speed, rpm
 
     def set_speed(self, port: int, speed: int) -> list[int]:
         mode = self.info.family.speed_mode
@@ -370,8 +374,9 @@ def cmd_status(args: argparse.Namespace) -> None:
             print(f"controller {controller_index}: {info.family.name} {info.vendor_id:04x}:{info.product_id:04x}")
             print(f"firmware: {firmware[0]}.{firmware[1]}.{firmware[2]}")
             for port in args.ports:
-                detected_port, speed, rpm = ctrl.fan_data(port)
-                print(f"port {port}: detected={detected_port} speed={speed}% rpm={rpm}")
+                status, speed, rpm = ctrl.fan_data(port)
+                fan = "yes" if rpm else "no"
+                print(f"port {port}: fan={fan} status=0x{status:02x} speed={speed}% rpm={rpm}")
 
 
 def cmd_set(args: argparse.Namespace) -> None:

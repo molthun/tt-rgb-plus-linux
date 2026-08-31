@@ -10,6 +10,7 @@ is known to support it.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import os
 import shlex
@@ -203,6 +204,29 @@ class TTController:
         if not self.info.family.can_save:
             raise RuntimeError("Save command is not considered safe for this controller family")
         return self.command([0x32, 0x53])
+
+
+def hold_refresh(
+    apply_once,
+    interval: float,
+    rounds: int | None = None,
+    sleeper=time.sleep,
+) -> int:
+    """Re-send an RGB payload until interrupted, returning the rounds completed.
+
+    Some controllers (confirmed on the 264a:233a LEDFanBox) fall back to their
+    built-in hardware effect a few seconds after the last command, so a colour
+    or effect only persists for as long as the host keeps refreshing it.
+    """
+    completed = 0
+    try:
+        while rounds is None or completed < rounds:
+            apply_once()
+            completed += 1
+            sleeper(interval)
+    except KeyboardInterrupt:
+        pass
+    return completed
 
 
 def known_family(pid: int) -> ControllerFamily | None:
@@ -467,20 +491,33 @@ def cmd_set_rgb(args: argparse.Namespace) -> None:
             )
             for idx, info in selected
         ]
-    for controller_index, info, selected_ports in selected_pairs:
-        with TTController(info) as ctrl:
+    with contextlib.ExitStack() as stack:
+        opened = []
+        for controller_index, info, selected_ports in selected_pairs:
+            ctrl = stack.enter_context(TTController(info))
             ctrl.init()
-            for port in selected_ports or []:
-                args.topology_controller_index = controller_index if args.use_topology or args.group else None
-                led_count = led_count_for_port(args, port)
-                print(
-                    f"setting controller {controller_index} port {port} "
-                    f"rgb=#{red:02x}{green:02x}{blue:02x} led_count={led_count}"
-                )
-                print_reply(ctrl.set_rgb(port, red, green, blue, led_count))
-            if args.save:
+            opened.append((controller_index, ctrl, selected_ports))
+
+        def apply_once(announce: bool = False) -> None:
+            for controller_index, ctrl, selected_ports in opened:
+                for port in selected_ports or []:
+                    args.topology_controller_index = controller_index if args.use_topology or args.group else None
+                    led_count = led_count_for_port(args, port)
+                    if announce:
+                        print(
+                            f"setting controller {controller_index} port {port} "
+                            f"rgb=#{red:02x}{green:02x}{blue:02x} led_count={led_count}"
+                        )
+                    reply = ctrl.set_rgb(port, red, green, blue, led_count)
+                    if announce:
+                        print_reply(reply)
+
+        apply_once(announce=True)
+        if args.save:
+            for controller_index, ctrl, _selected_ports in opened:
                 print(f"saving profile on controller {controller_index}")
                 print_reply(ctrl.save())
+        run_hold(args, apply_once)
 
 
 def cmd_set_rgb_raw(args: argparse.Namespace) -> None:
@@ -572,21 +609,34 @@ def cmd_set_rgb_effect(args: argparse.Namespace) -> None:
             )
             for idx, info in selected
         ]
-    for controller_index, info, selected_ports in selected_pairs:
-        with TTController(info) as ctrl:
+    with contextlib.ExitStack() as stack:
+        opened = []
+        for controller_index, info, selected_ports in selected_pairs:
+            ctrl = stack.enter_context(TTController(info))
             ctrl.init()
-            for port in selected_ports or []:
-                args.topology_controller_index = controller_index if args.use_topology or args.group else None
-                colors = effect_colors(args, port)
-                led_count = len(colors) if RGB_EFFECTS[args.effect]["colors"] == "leds" else "-"
-                print(
-                    f"setting controller {controller_index} port {port} "
-                    f"rgb_effect={args.effect} speed={args.speed} led_count={led_count}"
-                )
-                print_reply(ctrl.set_rgb_effect(port, args.effect, args.speed, colors))
-            if args.save:
+            opened.append((controller_index, ctrl, selected_ports))
+
+        def apply_once(announce: bool = False) -> None:
+            for controller_index, ctrl, selected_ports in opened:
+                for port in selected_ports or []:
+                    args.topology_controller_index = controller_index if args.use_topology or args.group else None
+                    colors = effect_colors(args, port)
+                    led_count = len(colors) if RGB_EFFECTS[args.effect]["colors"] == "leds" else "-"
+                    if announce:
+                        print(
+                            f"setting controller {controller_index} port {port} "
+                            f"rgb_effect={args.effect} speed={args.speed} led_count={led_count}"
+                        )
+                    reply = ctrl.set_rgb_effect(port, args.effect, args.speed, colors)
+                    if announce:
+                        print_reply(reply)
+
+        apply_once(announce=True)
+        if args.save:
+            for controller_index, ctrl, _selected_ports in opened:
                 print(f"saving profile on controller {controller_index}")
                 print_reply(ctrl.save())
+        run_hold(args, apply_once)
 
 
 def interpolate_color(left: tuple[int, int, int], right: tuple[int, int, int], pos: float) -> tuple[int, int, int]:
@@ -1396,6 +1446,29 @@ def cmd_auto_control(args: argparse.Namespace) -> None:
         )
 
 
+def add_hold_arguments(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--hold",
+        action="store_true",
+        help="Keep refreshing until interrupted; some controllers revert to their hardware effect otherwise",
+    )
+    parser.add_argument(
+        "--hold-interval",
+        type=float,
+        default=2.0,
+        help="Seconds between refreshes when --hold is set",
+    )
+
+
+def run_hold(args: argparse.Namespace, apply_once) -> None:
+    if not getattr(args, "hold", False):
+        return
+    interval = getattr(args, "hold_interval", 2.0)
+    print(f"holding; refreshing every {interval}s -- press Ctrl-C to stop")
+    rounds = hold_refresh(lambda: apply_once(False), interval)
+    print(f"stopped after {rounds} refreshes; the controller will revert to its hardware effect")
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Thermaltake TT RGB Plus fan control for Ubuntu/Linux")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -1548,6 +1621,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="Fan count by port for SWAFAN EX chains, for example: 1:3,2:3,3:3,4:1",
     )
     rgb_parser.add_argument("--save", action="store_true", help="Save to controller profile when supported")
+    add_hold_arguments(rgb_parser)
     rgb_parser.set_defaults(func=cmd_set_rgb)
 
     off_parser = sub.add_parser("rgb-off", help="Turn RGB off")
@@ -1564,6 +1638,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="Fan count by port for SWAFAN EX chains, for example: 1:3,2:3,3:3,4:1",
     )
     off_parser.add_argument("--save", action="store_true", help="Save to controller profile when supported")
+    add_hold_arguments(off_parser)
     off_parser.set_defaults(func=lambda args: cmd_set_rgb(argparse.Namespace(**vars(args), color="off")))
 
     raw_rgb_parser = sub.add_parser("set-rgb-raw", help="Send raw RGB mode for protocol discovery")
@@ -1608,6 +1683,7 @@ def build_parser() -> argparse.ArgumentParser:
     effect_parser.add_argument("--all-controllers", action="store_true", help="Apply to every supported controller")
     effect_parser.add_argument("-p", "--ports", nargs="+", type=int, default=[1, 2, 3, 4, 5])
     effect_parser.add_argument("--save", action="store_true", help="Save to controller profile when supported")
+    add_hold_arguments(effect_parser)
     effect_parser.set_defaults(func=cmd_set_rgb_effect)
 
     auto_parser = sub.add_parser("auto", help="Automatically adjust speed from CPU/GPU load")

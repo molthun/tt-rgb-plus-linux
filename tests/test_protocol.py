@@ -89,3 +89,68 @@ class FirmwareLayoutTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class RecordingSleeper:
+    """Captures the delays a caller asks for instead of actually waiting."""
+
+    def __init__(self):
+        self.delays = []
+
+    def __call__(self, seconds):
+        self.delays.append(seconds)
+
+
+class HoldRefreshTest(unittest.TestCase):
+    """The LEDFanBox reverts to its hardware rainbow a few seconds after the
+    last command, so a colour only persists while it is refreshed."""
+
+    def test_hold_refresh_resends_the_colour_to_every_port_each_round(self):
+        replies = {
+            (0x32, 0x52, port): [0x32, 0x52, 0xFC, port, 0x3C, 0x7D, 0x05]
+            for port in (1, 2)
+        }
+        ctrl = make_controller(replies)
+        sleeper = RecordingSleeper()
+
+        def apply_once():
+            for port in (1, 2):
+                ctrl.set_rgb(port, 255, 0, 0, 1)
+
+        tt.hold_refresh(apply_once, interval=2.0, rounds=3, sleeper=sleeper)
+
+        self.assertEqual(len(ctrl.dev.written), 6)
+        ports_written = [frame[3] for frame in ctrl.dev.written]
+        self.assertEqual(ports_written, [1, 2, 1, 2, 1, 2])
+
+    def test_hold_refresh_waits_the_configured_interval_between_rounds(self):
+        sleeper = RecordingSleeper()
+
+        tt.hold_refresh(lambda: None, interval=1.5, rounds=4, sleeper=sleeper)
+
+        self.assertEqual(sleeper.delays, [1.5, 1.5, 1.5, 1.5])
+
+    def test_hold_refresh_stops_cleanly_on_keyboard_interrupt(self):
+        calls = []
+
+        def apply_once():
+            calls.append(1)
+            if len(calls) == 2:
+                raise KeyboardInterrupt
+
+        rounds_done = tt.hold_refresh(apply_once, interval=0.1, sleeper=RecordingSleeper())
+
+        self.assertEqual(rounds_done, 1)
+
+
+class HoldCliTest(unittest.TestCase):
+    def test_set_rgb_accepts_hold_with_a_default_interval(self):
+        args = tt.build_parser().parse_args(["set-rgb", "red", "--hold"])
+
+        self.assertTrue(args.hold)
+        self.assertEqual(args.hold_interval, 2.0)
+
+    def test_set_rgb_effect_accepts_hold(self):
+        args = tt.build_parser().parse_args(["set-rgb-effect", "pulse", "fast", "--hold"])
+
+        self.assertTrue(args.hold)
